@@ -38,7 +38,7 @@ if __name__ == "__main__":
         tax_rate=0.35,
         tolerance=0.05,
         min_allocation=1e-3,
-        brokerage_min_non_equity=5.0,
+        brokerage_min_non_equity=5.0,  # how much liquidity to maintain (in $) for income crunch
         min_equity_pct_non_brokerage = 0.40  # ≥40% equity in 401k/IRA/HSA
     )
 
