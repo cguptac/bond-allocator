@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bond-allocator"
+version = "0.1.0"
+description = "Allocate your bond sleeve tax efficiently across different investment accounts"
+readme = "README.md"
+requires-python = ">=3.8"
+license = {text = "MIT"}
+authors = [{name = "cguptac"}]
+dependencies = [
+    "numpy",
+    "cvxpy",
+]
