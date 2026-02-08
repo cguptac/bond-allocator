@@ -24,22 +24,31 @@ if __name__ == "__main__":
         }
     }
 
+    # Tail Scenarios (most to least likely)
+    # 1. Valuation collapse for equities
+    # 2. Loss of reserve status for USD
+    # 3. Stagflation in the US
+    # 4. Inflationary default or currency debasement (printing money to pay debts)
+
     target_bond_types = {
-        'VGIT': 0.40,
-        'VTES': 0.25,
-        'IGOV': 0.10,
-        'VTIP': 0.25
+        'VGIT': 0.30,  # intermediate-term US Treasuries; helps with #1
+        'VTES': 0.20,  # short-term munis; tax efficient shock absorber with managed credit risk
+        'VTIP': 0.30,  # TIPS for inflation/monetary debasement; helps with #3 and #4
+        'IGOV': 0.20  # foreign bond exposure for USD tail risk; helps #2
     }
 
     optimizer = PortfolioOptimizer(
-        target_bond_pct=0.25,
-        accounts=accounts,
-        target_bond_types=target_bond_types,
-        tax_rate=0.35,
-        tolerance=0.05,
-        min_allocation=1e-3,
-        brokerage_min_non_equity=5.0,  # how much liquidity to maintain (in $) for income crunch
-        min_equity_pct_non_brokerage = 0.40  # ≥40% equity in 401k/IRA/HSA
+        target_bond_pct = 0.19,
+        accounts = accounts,
+        target_bond_types = target_bond_types,
+        tax_rate = 0.37,
+        tolerance = 0.01,
+        min_allocation = 0.0,
+        brokerage_min_non_equity = 5.0,
+        min_equity_pct_non_brokerage = 0.40,  # ≥40% equity in 401k/IRA/HSA
+        igov_brokerage_penalty = 1.0,  # Adjust this value to control strength
+        l1_weight = 1,  # small L1 penalty to collapse tiny allocations
+        l1_threshold = 0.5e-3  # dollar allocations smaller than this get squashed to 0
     )
 
     allocation, bond_comp, equity_total = optimizer.optimize()

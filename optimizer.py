@@ -4,16 +4,7 @@ import numpy as np
 
 class PortfolioOptimizer:
     """
-    Portfolio-level allocation optimizer for bonds and equities.
-
-    Features:
-    - Total portfolio inferred from account sizes
-    - Bond / equity sleeve enforced within ± tolerance
-    - Bond-type composition targeted at portfolio level
-    - Tax penalty only on taxable brokerage bonds except VTES
-    - Minimum dollar liquidity buffer in brokerage
-    - Minimum equity % in non-brokerage accounts
-    - Strictly positive allocations
+    Portfolio-level allocation optimizer for bonds and equities with optional L1 sparsity.
     """
 
     def __init__(
@@ -22,38 +13,22 @@ class PortfolioOptimizer:
         accounts,
         target_bond_types,
         tax_rate,
-        min_allocation=1e-3,
+        min_allocation=0.0,  # allow true zeros
         tolerance=0.05,
         brokerage_min_non_equity=0.0,
         min_equity_pct_non_brokerage=0.0,
+        igov_brokerage_penalty=1.0,
+        l1_weight=0.0,          # weight for L1 sparsity penalty
+        l1_threshold=1e-3       # threshold for zeroing tiny allocations
     ):
         """
         Parameters
         ----------
-        target_bond_pct : float
-            Target bond % of total portfolio (0–1)
-        accounts : dict
-            {
-              'account': {
-                  'amount': float,
-                  'allowed_bonds': [...],
-                  'allowed_equities': [...]
-              }
-            }
-        target_bond_types : dict
-            {bond_ticker: fraction_of_bond_sleeve}
-        tax_rate : float
-            Marginal tax rate applied to taxable brokerage bonds (except VTES)
-        min_allocation : float
-            Minimum allocation per variable (enforces positivity)
-        tolerance : float
-            Sleeve tolerance (± percentage)
-        brokerage_min_non_equity : float
-            Minimum dollar amount of non-equity assets in brokerage
-        min_equity_pct_non_brokerage : float
-            Minimum equity % for each non-brokerage account
+        l1_weight : float
+            Weight for L1 penalty to promote sparsity
+        l1_threshold : float
+            Post-optimization threshold below which allocations are set to zero
         """
-
         self.accounts = accounts
         self.bond_types = list(target_bond_types.keys())
         self.target_bond_types = target_bond_types
@@ -62,6 +37,9 @@ class PortfolioOptimizer:
         self.tolerance = tolerance
         self.brokerage_min_non_equity = brokerage_min_non_equity
         self.min_equity_pct_non_brokerage = min_equity_pct_non_brokerage
+        self.igov_brokerage_penalty = igov_brokerage_penalty
+        self.l1_weight = l1_weight
+        self.l1_threshold = l1_threshold
         self.equity_type = "EQUITY"
 
         # Portfolio totals
@@ -71,15 +49,12 @@ class PortfolioOptimizer:
 
         # Flatten decision variables
         self.variables = []
-        idx = 0
         for acc_name, acc in accounts.items():
             for b in self.bond_types:
                 if b in acc["allowed_bonds"]:
                     self.variables.append((acc_name, b))
-                    idx += 1
             for eq in acc["allowed_equities"]:
                 self.variables.append((acc_name, eq))
-                idx += 1
 
         self.n_vars = len(self.variables)
 
@@ -90,9 +65,7 @@ class PortfolioOptimizer:
         bond_totals = []
         for b in self.bond_types:
             idxs = [i for i, (_, t) in enumerate(self.variables) if t == b]
-            bond_totals.append(
-                cp.sum(cp.hstack([x[i] for i in idxs])) if idxs else 0.0
-            )
+            bond_totals.append(cp.sum(cp.hstack([x[i] for i in idxs])) if idxs else 0.0)
         bond_totals = cp.hstack(bond_totals)
 
         target_values = np.array(
@@ -112,70 +85,66 @@ class PortfolioOptimizer:
         )
         tax_penalty = tax_weights @ x
 
-        objective = cp.Minimize(cp.sum_squares(deviation) + 1e-3 * tax_penalty)
+        # ----- IGOV Brokerage penalty -----
+        igov_weights = np.array(
+            [
+                self.igov_brokerage_penalty
+                if (acc == "Brokerage" and t == "IGOV")
+                else 0.0
+                for (acc, t) in self.variables
+            ]
+        )
+        igov_penalty = igov_weights @ x
+
+        # ----- Objective with optional L1 sparsity -----
+        objective = cp.Minimize(
+            cp.sum_squares(deviation)
+            + 1e-1 * tax_penalty
+            + 1e-1 * igov_penalty
+            + self.l1_weight * cp.norm1(x)  # L1 sparsity
+        )
 
         constraints = []
 
         # ----- Portfolio-level sleeve constraints -----
         constraints += [
-            bond_totals.sum()
-            >= (1 - self.tolerance) * self.total_bond_value,
-            bond_totals.sum()
-            <= (1 + self.tolerance) * self.total_bond_value,
+            bond_totals.sum() >= (1 - self.tolerance) * self.total_bond_value,
+            bond_totals.sum() <= (1 + self.tolerance) * self.total_bond_value,
         ]
 
         equity_idxs = [i for i, (_, t) in enumerate(self.variables) if t == self.equity_type]
         if equity_idxs:
             total_equity_expr = cp.sum(cp.hstack([x[i] for i in equity_idxs]))
             constraints += [
-                total_equity_expr
-                >= (1 - self.tolerance) * self.total_equity_value,
-                total_equity_expr
-                <= (1 + self.tolerance) * self.total_equity_value,
+                total_equity_expr >= (1 - self.tolerance) * self.total_equity_value,
+                total_equity_expr <= (1 + self.tolerance) * self.total_equity_value,
             ]
 
         # ----- Account capacity constraints -----
         for acc_name, acc in self.accounts.items():
             idxs = [i for i, (a, _) in enumerate(self.variables) if a == acc_name]
             if idxs:
-                constraints.append(
-                    cp.sum(cp.hstack([x[i] for i in idxs])) <= acc["amount"]
-                )
+                constraints.append(cp.sum(cp.hstack([x[i] for i in idxs])) <= acc["amount"])
 
         # ----- Brokerage liquidity constraint (non-equity $ minimum) -----
         if self.brokerage_min_non_equity > 0:
-            idxs = [
-                i
-                for i, (acc, t) in enumerate(self.variables)
-                if acc == "Brokerage" and t in self.bond_types
-            ]
+            idxs = [i for i, (acc, t) in enumerate(self.variables) if acc == "Brokerage" and t in self.bond_types]
             if idxs:
-                constraints.append(
-                    cp.sum(cp.hstack([x[i] for i in idxs]))
-                    >= self.brokerage_min_non_equity
-                )
+                constraints.append(cp.sum(cp.hstack([x[i] for i in idxs])) >= self.brokerage_min_non_equity)
 
         # ----- Minimum equity % in non-brokerage accounts -----
         if self.min_equity_pct_non_brokerage > 0:
             for acc_name, acc in self.accounts.items():
                 if acc_name == "Brokerage":
                     continue
-
-                idxs = [
-                    i
-                    for i, (a, t) in enumerate(self.variables)
-                    if a == acc_name and t == self.equity_type
-                ]
-
+                idxs = [i for i, (a, t) in enumerate(self.variables) if a == acc_name and t == self.equity_type]
                 if idxs:
-                    constraints.append(
-                        cp.sum(cp.hstack([x[i] for i in idxs]))
-                        >= self.min_equity_pct_non_brokerage * acc["amount"]
-                    )
+                    constraints.append(cp.sum(cp.hstack([x[i] for i in idxs])) >= self.min_equity_pct_non_brokerage * acc["amount"])
 
         # ----- Strict positivity -----
-        for i in range(self.n_vars):
-            constraints.append(x[i] >= self.min_allocation)
+        if self.min_allocation > 0:
+            for i in range(self.n_vars):
+                constraints.append(x[i] >= self.min_allocation)
 
         # ----- Solve -----
         prob = cp.Problem(objective, constraints)
@@ -187,7 +156,11 @@ class PortfolioOptimizer:
         # ----- Results -----
         allocation = {acc: {} for acc in self.accounts}
         for i, (acc, t) in enumerate(self.variables):
-            allocation[acc][t] = x.value[i]
+            val = x.value[i]
+            # Zero-out tiny allocations
+            if val < self.l1_threshold:
+                val = 0.0
+            allocation[acc][t] = val
 
         total_bonds = sum(
             allocation[a].get(b, 0.0)
@@ -197,11 +170,10 @@ class PortfolioOptimizer:
 
         bond_comp = {
             b: sum(allocation[a].get(b, 0.0) for a in allocation) / total_bonds
+            if total_bonds > 0 else 0.0
             for b in self.bond_types
         }
 
-        total_equity = sum(
-            allocation[a].get(self.equity_type, 0.0) for a in allocation
-        )
+        total_equity = sum(allocation[a].get(self.equity_type, 0.0) for a in allocation)
 
         return allocation, bond_comp, total_equity
